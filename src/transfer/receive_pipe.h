@@ -1,5 +1,7 @@
 #pragma once
 
+#include "transfer/part_write_throttle.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
@@ -46,7 +48,7 @@ private:
     int file_fd_ = -1; // owned by CheckpointWorker
     bool relay_ = false;
     bool valid_ = false;
-    uint32_t test_write_delay_us_ = 0;   // Test-only delay for writing to the .part file
+    PartWriteThrottle test_write_throttle_;
     std::thread writer_;
     WrittenCallback on_written_;
     uint64_t queued_ = 0;

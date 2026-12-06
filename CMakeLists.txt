@@ -30,6 +30,7 @@ add_executable(flashshare
     src/transfer/transfer_store.cpp
     src/transfer/checkpoint_worker.cpp
     src/transfer/receive_pipe.cpp
+    src/transfer/relay_buffer.cpp
     src/transfer/receiver.cpp
     src/crypto/cipher.cpp
     src/util/logger.cpp

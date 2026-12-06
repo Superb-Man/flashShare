@@ -1,13 +1,17 @@
 #include "transfer/relay_forwarder.h"
 
 #include "transfer/receive_pipe.h"
+#include "transfer/relay_buffer.h"
 #include "transfer/scoped_file.h"
 #include "util/logger.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -22,6 +26,27 @@
 
 namespace flashshare {
 
+namespace {
+
+void test_forward_delay(size_t bytes) {
+    // Test-only throughput limit shared by sendfile and buffered send.
+    static const unsigned long microseconds_per_mib = [] {
+        const char* value = std::getenv("FLASHSHARE_TEST_RELAY_FORWARD_US_PER_MIB");
+        if (!value) return 0UL;
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long delay = std::strtoul(value, &end, 10);
+        return end != value && *end == '\0' && errno == 0 && delay <= 1000000
+                   ? delay : 0UL;
+    }();
+    if (microseconds_per_mib == 0) return;
+    const uint64_t delay = (static_cast<uint64_t>(bytes) * microseconds_per_mib +
+                            1024 * 1024 - 1) / (1024 * 1024);
+    if (delay > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay));
+}
+
+} // namespace
+
 RelayForwarder::RelayForwarder(std::string downstream_address,
                                uint16_t downstream_port,
                                TransferRequest upstream_request,
@@ -33,6 +58,7 @@ RelayForwarder::RelayForwarder(std::string downstream_address,
     available_.reserve(files_.size());
     verified_.reserve(files_.size());
     live_pipes_.resize(files_.size());
+    live_buffers_.resize(files_.size());
 
     // A file finished during an earlier connection has all of its bytes
     // available immediately; a partially received one starts from whatever
@@ -133,12 +159,21 @@ bool RelayForwarder::start() {
      * Determine if live pipe mode can be enabled based on the upstream request
      * and the state of the files.
      */
-    live_pipe_mode_ = upstream_request_.pipe && !upstream_request_.encrypted;
+    const char* buffered = std::getenv("FLASHSHARE_TEST_RELAY_SEND");
+    live_buffer_mode_ = upstream_request_.pipe && !upstream_request_.encrypted &&
+                        buffered && std::strcmp(buffered, "1") == 0;
+    live_pipe_mode_ = upstream_request_.pipe && !upstream_request_.encrypted &&
+                      !live_buffer_mode_;
     for (size_t i = 0; i < files_.size(); ++i) {
         if (files_[i].completed || files_[i].initial_available != 0 || downstream_offsets_[i] != 0) {
             live_pipe_mode_ = false;
+            live_buffer_mode_ = false;
             break;
         }
+    }
+    if (live_buffer_mode_) {
+        LOG_INFO("Using buffered recv/send relay forwarding to %s:%u",
+                 downstream_address_.c_str(), downstream_port_);
     }
 #endif
 
@@ -167,6 +202,19 @@ bool RelayForwarder::attach_live_pipe(uint32_t file_index, std::shared_ptr<Recei
         live_pipes_[file_index] = std::move(pipe);
     }
 
+    data_available_.notify_all();
+    return true;
+}
+
+bool RelayForwarder::attach_live_buffer(uint32_t file_index, std::shared_ptr<RelayBuffer> buffer) {
+    if (!live_buffer_mode_ || !buffer) return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (aborted_ || file_index >= live_buffers_.size() || live_buffers_[file_index]) {
+            return false;
+        }
+        live_buffers_[file_index] = std::move(buffer);
+    }
     data_available_.notify_all();
     return true;
 }
@@ -236,12 +284,14 @@ bool RelayForwarder::wait_for_upstream_complete() {
 void RelayForwarder::abort() {
 #ifdef __linux__
     std::vector<std::shared_ptr<ReceivePipe>> pipes;
+    std::vector<std::shared_ptr<RelayBuffer>> buffers;
 #endif
     {
         std::lock_guard<std::mutex> lock(mutex_);
         aborted_ = true;
 #ifdef __linux__
         pipes = live_pipes_;
+        buffers = live_buffers_;
 #endif
     }
     data_available_.notify_all();
@@ -251,6 +301,9 @@ void RelayForwarder::abort() {
      */
     for (const auto& pipe : pipes) {
         if (pipe) pipe->abort();
+    }
+    for (const auto& buffer : buffers) {
+        if (buffer) buffer->abort();
     }
 #endif
     // A rebuilding upstream must also wake a forwarding worker blocked in
@@ -271,6 +324,47 @@ bool RelayForwarder::forward_file(const RelayFileFlow& file, uint64_t start_offs
     uint64_t sent = start_offset;
 
 #ifdef __linux__
+
+    if (live_buffer_mode_) {
+        std::shared_ptr<RelayBuffer> buffer;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            data_available_.wait(lock, [&] {
+                return aborted_ || live_buffers_[file.file_index] != nullptr;
+            });
+            if (aborted_) return false;
+            buffer = live_buffers_[file.file_index];
+        }
+
+        downstream_->socket().set_cork(false);
+        downstream_->socket().set_cork(true);
+        while (sent < file.expected_size) {
+            RelayBuffer::Chunk chunk;
+            if (!buffer->pop(chunk)) return false;
+            if (chunk->size() > file.expected_size - sent) {
+                fail("Buffered relay received too many bytes for " + file.relpath);
+                return false;
+            }
+
+            size_t offset = 0;
+            while (offset < chunk->size()) {
+                const ssize_t n = downstream_->socket().send(
+                    chunk->data() + offset, chunk->size() - offset, 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    fail("Buffered relay send failed for " + file.relpath + ": " +
+                         (n == 0 ? "connection closed" : strerror(errno)));
+                    return false;
+                }
+                offset += static_cast<size_t>(n);
+                sent += static_cast<uint64_t>(n);
+                bytes_forwarded_ += static_cast<uint64_t>(n);
+                test_forward_delay(static_cast<size_t>(n));
+            }
+        }
+        downstream_->socket().set_cork(false);
+        downstream_->socket().set_cork(true);
+    }
 
     /**
      * If live pipe mode is enabled, we need to wait for the live pipe
@@ -325,6 +419,7 @@ bool RelayForwarder::forward_file(const RelayFileFlow& file, uint64_t start_offs
 
             sent += static_cast<uint64_t>(n);
             bytes_forwarded_ += static_cast<uint64_t>(n);
+            test_forward_delay(static_cast<size_t>(n));
         }
 
         if (!file_fallback) {
@@ -420,6 +515,7 @@ bool RelayForwarder::forward_file(const RelayFileFlow& file, uint64_t start_offs
 
             sent += static_cast<uint64_t>(n);
             bytes_forwarded_ += static_cast<uint64_t>(n);
+            test_forward_delay(static_cast<size_t>(n));
         }
 
         if (sent < file.expected_size &&

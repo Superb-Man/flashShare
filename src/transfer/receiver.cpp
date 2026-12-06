@@ -5,12 +5,16 @@
 #include "util/sha256.h"
 #include "transfer/transfer_store.h"
 #include "transfer/checkpoint_worker.h"
+#include "transfer/part_write_throttle.h"
 #include "transfer/receive_pipe.h"
+#include "transfer/relay_buffer.h"
 
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <cerrno>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -247,6 +251,7 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
     CheckpointWorker checkpoints(fd, *transfer_store_, transfer, file);
     constexpr uint64_t MAX_UNCHECKPOINTED = 64 * 1024 * 1024;
     const bool live_relay = forwarder && forwarder->live_pipe_mode();
+    const bool live_buffer = forwarder && forwarder->live_buffer_mode();
 
     auto checkpoint = [&]() -> bool {
         if (!checkpoints.request(received)) return false;
@@ -262,15 +267,19 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
         constexpr uint64_t CHECKPOINT_INTERVAL = 4 * 1024 * 1024;
 
 #ifdef __linux__
-        /**
-         * Create a receive pipe for live relay mode. This pipe will be used
-         * to receive incoming file data directly into the file descriptor.
-         */
-        auto pipe = std::make_shared<ReceivePipe>(live_relay);
+        std::shared_ptr<ReceivePipe> pipe;
+        std::shared_ptr<RelayBuffer> relay_buffer;
+        PartWriteThrottle buffered_write_throttle;
 
-        if (!pipe->valid()) {
-            LOG_ERROR("Cannot create receive pipe: %s", strerror(errno));
-            return false;
+        if (live_buffer) {
+            relay_buffer = std::make_shared<RelayBuffer>();
+            if (!forwarder->attach_live_buffer(file.file_index, relay_buffer)) return false;
+        } else {
+            pipe = std::make_shared<ReceivePipe>(live_relay);
+            if (!pipe->valid()) {
+                LOG_ERROR("Cannot create receive pipe: %s", strerror(errno));
+                return false;
+            }
         }
 
         /*
@@ -312,15 +321,20 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
         std::vector<uint8_t> buffer(BUFFER_SIZE);
 #endif
         uint64_t last_checkpoint = received;
-        // bool publish_bytes = !live_relay;
-
         while (received < file.expected_size) {
             const size_t wanted = static_cast<size_t>(
                 std::min<uint64_t>(BUFFER_SIZE, file.expected_size - received)
             );
 
 #ifdef __linux__
-            ssize_t n = pipe->receive_to_file(conn.socket().fd(), fd, wanted);
+            std::shared_ptr<std::vector<uint8_t>> chunk;
+            ssize_t n;
+            if (live_buffer) {
+                chunk = std::make_shared<std::vector<uint8_t>>(wanted);
+                n = conn.socket().recv(chunk->data(), wanted, 0);
+            } else {
+                n = pipe->receive_to_file(conn.socket().fd(), fd, wanted);
+            }
 #else
             ssize_t n = conn.socket().recv(buffer.data(), wanted, 0);
 #endif
@@ -334,6 +348,27 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
                 LOG_ERROR("Connection closed during file transfer");
                 return false;
             }
+
+#ifdef __linux__
+            if (live_buffer) {
+                chunk->resize(static_cast<size_t>(n));
+                size_t written = 0;
+                while (written < chunk->size()) {
+                    buffered_write_throttle.before_write();
+                    const ssize_t w = ::write(fd, chunk->data() + written,
+                                              chunk->size() - written);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) {
+                        LOG_ERROR("Buffered relay write failed: %s",
+                                  w == 0 ? "no progress" : strerror(errno));
+                        return false;
+                    }
+                    buffered_write_throttle.wrote(static_cast<size_t>(w));
+                    written += static_cast<size_t>(w);
+                }
+                if (!relay_buffer->push(std::move(chunk))) return false;
+            }
+#endif
 
 #ifndef __linux__
             ssize_t written = 0;
@@ -366,8 +401,10 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
                 forwarder->publish(file.file_index, received);
             }
 
-            if (!live_relay && received - last_checkpoint >= CHECKPOINT_INTERVAL) {
-                if (!checkpoint()) {
+            if (received - last_checkpoint >= CHECKPOINT_INTERVAL) {
+                if (live_buffer) {
+                    if (!checkpoints.request(received)) return false;
+                } else if (!live_relay && !checkpoint()) {
                     return false;
                 }
                 last_checkpoint = received;

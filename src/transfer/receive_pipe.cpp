@@ -4,8 +4,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
-#include <cstdlib>
 #include <fcntl.h>
 #include <thread>
 #include <unistd.h>
@@ -18,18 +16,6 @@
 namespace flashshare {
 
 ReceivePipe::ReceivePipe(bool relay) : relay_(relay) {
-
-    // Test-only delay for partial file writes.
-    if (const char* value = std::getenv("FLASHSHARE_TEST_PART_WRITE_DELAY_US")) {
-        char* end = nullptr;
-        errno = 0;
-        const unsigned long delay = std::strtoul(value, &end, 10);
-
-        if (end != value && *end == '\0' && errno == 0 && delay <= 1000000) {
-            test_write_delay_us_ = static_cast<uint32_t>(delay);
-        }
-    }
-
     if (::pipe(receive_fds_) != 0) 
         return;
     if (relay_ && ::pipe(forward_fds_) != 0) {
@@ -132,9 +118,7 @@ void ReceivePipe::write_file() {
                 queued_ - written_, 256 * 1024));
         }
 
-        if (test_write_delay_us_ > 0) {
-            std::this_thread::sleep_for(std::chrono::microseconds(test_write_delay_us_));
-        }
+        test_write_throttle_.before_write();
 
         ssize_t n;
         do {
@@ -147,6 +131,7 @@ void ReceivePipe::write_file() {
             changed_.notify_all();
             return;
         }
+        test_write_throttle_.wrote(static_cast<size_t>(n));
 
         uint64_t written;
         {
@@ -270,14 +255,6 @@ ssize_t ReceivePipe::receive_to_file(int socket_fd, int file_fd, size_t count) {
             }
         }
 
-        /*
-         *The non-relay path retains its direct write. In relay mode the
-         * writer thread applies this delay without holding up socket reads.
-         */
-        if (!relay_ && test_write_delay_us_ > 0) {
-            std::this_thread::sleep_for(std::chrono::microseconds(test_write_delay_us_));
-        }
-
         size_t stored = 0;
         while (stored < to_store) {
 
@@ -295,6 +272,7 @@ ssize_t ReceivePipe::receive_to_file(int socket_fd, int file_fd, size_t count) {
              * Move the local branch into the writer's pipe. Wait if it fills
              * until the writer makes room.
              */
+            if (!relay_) test_write_throttle_.before_write();
             ssize_t n = ::splice(receive_fds_[0], nullptr,
                                  relay_ ? file_fds_[1] : file_fd, nullptr,
                                  to_store - stored,
@@ -319,6 +297,7 @@ ssize_t ReceivePipe::receive_to_file(int socket_fd, int file_fd, size_t count) {
                 if (n == 0) errno = EIO;
                 return -1;
             }
+            if (!relay_) test_write_throttle_.wrote(static_cast<size_t>(n));
             stored += static_cast<size_t>(n);
 
             if (relay_) {

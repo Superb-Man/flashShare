@@ -14,6 +14,7 @@
 namespace flashshare {
 
 class ReceivePipe;
+class RelayBuffer;
 
 struct RelayFileFlow {
     uint32_t file_index = 0;
@@ -56,9 +57,11 @@ public:
     bool start();
 
     bool live_pipe_mode() const { return live_pipe_mode_; }
+    bool live_buffer_mode() const { return live_buffer_mode_; }
 
 #ifdef __linux__
     bool attach_live_pipe(uint32_t file_index, std::shared_ptr<ReceivePipe> pipe);
+    bool attach_live_buffer(uint32_t file_index, std::shared_ptr<RelayBuffer> buffer);
 #endif
 
     // Called after bytes reach .part: by the receive thread in file mode,
@@ -99,7 +102,9 @@ private:
     std::unique_ptr<Connection> downstream_;
     std::vector<uint64_t> downstream_offsets_;
     bool live_pipe_mode_ = false;
+    bool live_buffer_mode_ = false;
     std::vector<std::shared_ptr<ReceivePipe>> live_pipes_; // guarded by mutex_
+    std::vector<std::shared_ptr<RelayBuffer>> live_buffers_; // guarded by mutex_
 
     std::mutex mutex_;
     std::condition_variable data_available_;
