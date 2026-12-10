@@ -65,7 +65,7 @@ public:
 #endif
 
     // Called after bytes reach .part: by the receive thread in file mode,
-    // or by the partial-file writer in live pipe mode.
+    // or by the local writer in either live mode.
     void publish(uint32_t file_index, uint64_t available);
 
     // Called only after this node has verified and finalized the file.

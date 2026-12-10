@@ -29,7 +29,7 @@ namespace flashshare {
 namespace {
 
 void test_forward_delay(size_t bytes) {
-    // Test-only throughput limit shared by sendfile and buffered send.
+    // Test-only throughput limit shared by the relay forwarding paths.
     static const unsigned long microseconds_per_mib = [] {
         const char* value = std::getenv("FLASHSHARE_TEST_RELAY_FORWARD_US_PER_MIB");
         if (!value) return 0UL;
@@ -340,7 +340,8 @@ bool RelayForwarder::forward_file(const RelayFileFlow& file, uint64_t start_offs
         downstream_->socket().set_cork(true);
         while (sent < file.expected_size) {
             RelayBuffer::Chunk chunk;
-            if (!buffer->pop(chunk)) return false;
+            RelayBuffer::Ticket ticket;
+            if (!buffer->pop_for_send(chunk, ticket)) return false;
             if (chunk->size() > file.expected_size - sent) {
                 fail("Buffered relay received too many bytes for " + file.relpath);
                 return false;
@@ -361,6 +362,7 @@ bool RelayForwarder::forward_file(const RelayFileFlow& file, uint64_t start_offs
                 bytes_forwarded_ += static_cast<uint64_t>(n);
                 test_forward_delay(static_cast<size_t>(n));
             }
+            buffer->sent(ticket);
         }
         downstream_->socket().set_cork(false);
         downstream_->socket().set_cork(true);

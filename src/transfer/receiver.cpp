@@ -5,7 +5,6 @@
 #include "util/sha256.h"
 #include "transfer/transfer_store.h"
 #include "transfer/checkpoint_worker.h"
-#include "transfer/part_write_throttle.h"
 #include "transfer/receive_pipe.h"
 #include "transfer/relay_buffer.h"
 
@@ -269,7 +268,6 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
 #ifdef __linux__
         std::shared_ptr<ReceivePipe> pipe;
         std::shared_ptr<RelayBuffer> relay_buffer;
-        PartWriteThrottle buffered_write_throttle;
 
         if (live_buffer) {
             relay_buffer = std::make_shared<RelayBuffer>();
@@ -287,9 +285,16 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
          * this file after the receive operation ends.
          */
         struct WriterGuard {
-            ReceivePipe* pipe;
-            ~WriterGuard() { if (pipe) pipe->finish_writer(); }
-        } writer_guard{nullptr};
+            ReceivePipe* pipe = nullptr;
+            RelayBuffer* buffer = nullptr;
+            ~WriterGuard() {
+                if (pipe) pipe->finish_writer();
+                if (buffer) {
+                    buffer->abort();
+                    buffer->finish_writer();
+                }
+            }
+        } writer_guard;
 
         /*
          * Start the .part writer. As it saves bytes, publish the written
@@ -313,6 +318,26 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
                 return false;
             }
             writer_guard.pipe = pipe.get();
+        }
+
+        if (live_buffer) {
+            const uint64_t start = received;
+            const uint32_t index = file.file_index;
+            if (!relay_buffer->start_writer(fd,
+                    [forwarder, &checkpoints, start, index,
+                     last_checkpoint = start](uint64_t written) mutable {
+                        const uint64_t offset = start + written;
+                        forwarder->publish(index, offset);
+                        if (offset - last_checkpoint >= CHECKPOINT_INTERVAL) {
+                            if (!checkpoints.request(offset)) return false;
+                            last_checkpoint = offset;
+                        }
+                        return true;
+                    })) {
+                LOG_ERROR("Cannot start buffered relay partial-file writer");
+                return false;
+            }
+            writer_guard.buffer = relay_buffer.get();
         }
 
 
@@ -352,20 +377,6 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
 #ifdef __linux__
             if (live_buffer) {
                 chunk->resize(static_cast<size_t>(n));
-                size_t written = 0;
-                while (written < chunk->size()) {
-                    buffered_write_throttle.before_write();
-                    const ssize_t w = ::write(fd, chunk->data() + written,
-                                              chunk->size() - written);
-                    if (w < 0 && errno == EINTR) continue;
-                    if (w <= 0) {
-                        LOG_ERROR("Buffered relay write failed: %s",
-                                  w == 0 ? "no progress" : strerror(errno));
-                        return false;
-                    }
-                    buffered_write_throttle.wrote(static_cast<size_t>(w));
-                    written += static_cast<size_t>(w);
-                }
                 if (!relay_buffer->push(std::move(chunk))) return false;
             }
 #endif
@@ -397,14 +408,12 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
 // #endif
             
             // The relay writer publishes saved offsets for sendfile fallback.
-            if (forwarder && !live_relay) {
+            if (forwarder && !live_relay && !live_buffer) {
                 forwarder->publish(file.file_index, received);
             }
 
-            if (received - last_checkpoint >= CHECKPOINT_INTERVAL) {
-                if (live_buffer) {
-                    if (!checkpoints.request(received)) return false;
-                } else if (!live_relay && !checkpoint()) {
+            if (!live_buffer && received - last_checkpoint >= CHECKPOINT_INTERVAL) {
+                if (!live_relay && !checkpoint()) {
                     return false;
                 }
                 last_checkpoint = received;
@@ -420,6 +429,11 @@ bool Receiver::recv_file(Connection& conn, StoredTransfer& transfer,
             LOG_ERROR("Cannot finish relay partial-file write: %s", strerror(errno));
             return false;
         }
+        if (live_buffer && !relay_buffer->finish_writer()) {
+            LOG_ERROR("Cannot finish buffered relay partial-file write: %s", strerror(errno));
+            return false;
+        }
+        writer_guard.buffer = nullptr;
 #endif
 
     } else {

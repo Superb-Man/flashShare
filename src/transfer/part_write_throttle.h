@@ -7,14 +7,23 @@
 #include <cstdlib>
 #include <thread>
 
-// Test-only pacing for .part writes. The configured time is per MiB of
-// bytes actually written, so different write sizes get the same rate limit.
+// Test-only pacing for .part writes. A fixed delay reproduces the earlier
+// per-write test; byte-based pacing gives different write sizes one rate.
 
 namespace flashshare {
 
 class PartWriteThrottle {
 public:
     PartWriteThrottle() {
+        if (const char* value = std::getenv("FLASHSHARE_TEST_PART_WRITE_DELAY_US")) {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long delay = std::strtoul(value, &end, 10);
+            if (end != value && *end == '\0' && errno == 0 && delay <= 1000000) {
+                write_delay_us_ = delay;
+            }
+        }
+
         const char* value = std::getenv("FLASHSHARE_TEST_PART_WRITE_US_PER_MIB");
         if (!value) return;
 
@@ -27,6 +36,10 @@ public:
     }
 
     void before_write() const {
+        if (write_delay_us_ > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(write_delay_us_));
+            return;
+        }
         if (microseconds_per_mib_ == 0) return;
 
         /*Allow small bursts instead of sleeping once for every short write.*/
@@ -37,7 +50,7 @@ public:
     }
 
     void wrote(size_t bytes) {
-        if (microseconds_per_mib_ == 0 || bytes == 0) return;
+        if (write_delay_us_ > 0 || microseconds_per_mib_ == 0 || bytes == 0) return;
 
         const auto now = Clock::now();
         if (next_write_ < now) next_write_ = now;
@@ -51,6 +64,7 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
+    unsigned long write_delay_us_ = 0;
     unsigned long microseconds_per_mib_ = 0;
     uint64_t remainder_ = 0;
     Clock::time_point next_write_{};
