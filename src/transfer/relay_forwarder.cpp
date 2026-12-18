@@ -552,6 +552,13 @@ void RelayForwarder::forward_loop() {
             abort();
             return;
         }
+#ifdef __linux__
+        // The forwarded file no longer needs its pipe descriptors.
+        if (live_pipe_mode_) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            live_pipes_[i].reset();
+        }
+#endif
     }
 
     if (!wait_for_upstream_complete()) return;

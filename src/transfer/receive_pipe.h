@@ -2,6 +2,7 @@
 
 #include "transfer/part_write_throttle.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
@@ -11,7 +12,7 @@
 #include <thread>
 
 // Linux pipes used by the unencrypted receiver. A relay tees incoming bytes
-// to the downstream and queues the local branch for a separate .part writer.
+// to the downstream and hands the receive pipe to a separate .part writer.
 // If the downstream pipe fills, forwarding continues from written .part bytes.
 
 namespace flashshare {
@@ -41,18 +42,31 @@ public:
     void abort();
 
 private:
+    struct Pipe {
+        int fds[2]{-1, -1};
+        size_t bytes = 0;
+        int capacity = 0;
+    };
+
     void write_file();
-    int receive_fds_[2]{-1, -1};         // Pipe for receiving data from the socket
-    int forward_fds_[2]{-1, -1};         // Pipe for forwarding data to the socket
-    int file_fds_[2]{-1, -1};
+    void close_receive_pipes();
+    void pack_small_receive(Pipe& pipe);
+    bool write_part(int pipe_fd, int file_fd, size_t bytes, uint64_t& written);
+
+    // One active receive and up to sixteen more pipes waiting on the writer.
+    static constexpr size_t PIPE_COUNT = 17;
+    static constexpr size_t WRITE_CHUNK_SIZE = 256 * 1024;
+    std::array<Pipe, PIPE_COUNT> receive_pipes_;
+    size_t pipe_count_;
+    size_t first_pipe_ = 0;
+    size_t pending_pipes_ = 0;
+    int forward_fds_[2]{-1, -1};
     int file_fd_ = -1; // owned by CheckpointWorker
     bool relay_ = false;
     bool valid_ = false;
     PartWriteThrottle test_write_throttle_;
     std::thread writer_;
     WrittenCallback on_written_;
-    uint64_t queued_ = 0;
-    uint64_t written_ = 0;
     bool writer_closed_ = false;
     int writer_error_ = 0;
     std::mutex mutex_;

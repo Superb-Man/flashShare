@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <thread>
 #include <unistd.h>
@@ -15,53 +16,60 @@
 
 namespace flashshare {
 
-ReceivePipe::ReceivePipe(bool relay) : relay_(relay) {
-    if (::pipe(receive_fds_) != 0) 
-        return;
-    if (relay_ && ::pipe(forward_fds_) != 0) {
-        ::close(receive_fds_[0]);
-        ::close(receive_fds_[1]);
-
-        receive_fds_[0] = receive_fds_[1] = -1;
-        return;
+ReceivePipe::ReceivePipe(bool relay) : pipe_count_(relay ? PIPE_COUNT : 1), relay_(relay) {
+    // Allow the benchmark to match the shared design's total pipe capacity.
+    if (relay_) {
+        if (const char* value = std::getenv("FLASHSHARE_TEST_RELAY_PIPE_COUNT")) {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long count = std::strtoul(value, &end, 10);
+            if (errno == 0 && end != value && *end == '\0' && count > 0 && count <= PIPE_COUNT) {
+                pipe_count_ = count;
+            }
+        }
     }
 
-    /*
-    * Give the local file writer its own pipe. The forwarding pipe can then be
-    * drained independently while incoming bytes wait to be saved to .part.
-    */
-    if (relay_ && ::pipe(file_fds_) != 0) {
-        for (int fd : receive_fds_) ::close(fd);
-        for (int fd : forward_fds_) ::close(fd);
-        receive_fds_[0] = receive_fds_[1] = -1;
-        forward_fds_[0] = forward_fds_[1] = -1;
-        return;
+    if (::pipe(receive_pipes_[0].fds) != 0) return;
+
+    // Size relay pipes for a whole writer batch. Keep roughly the shared
+    // design's budget: 1 MiB of queued data plus the active receive pipe.
+    // The pipe experiments set their own sizes to compare specific budgets.
+    const bool size_for_batch = relay_ && !std::getenv("FLASHSHARE_TEST_KEEP_RX_PIPE_SIZE") &&
+        ::fcntl(receive_pipes_[0].fds[1], F_SETPIPE_SZ, WRITE_CHUNK_SIZE) > 0;
+    
+    if (size_for_batch && pipe_count_ == PIPE_COUNT) {
+        pipe_count_ = 1 + (1024 * 1024) / WRITE_CHUNK_SIZE;
+    }
+
+    for (size_t i = 1; i < pipe_count_; ++i) {
+        if (::pipe(receive_pipes_[i].fds) != 0) return;
+
+        if (size_for_batch) {
+            ::fcntl(receive_pipes_[i].fds[1], F_SETPIPE_SZ, WRITE_CHUNK_SIZE);
+        }
     }
     if (relay_) {
-        const int flags = ::fcntl(file_fds_[1], F_GETFL);
-        if (flags < 0 || ::fcntl(file_fds_[1], F_SETFL, flags | O_NONBLOCK) < 0) {
-            for (int fd : receive_fds_) ::close(fd);
-            for (int fd : forward_fds_) ::close(fd);
-            for (int fd : file_fds_) ::close(fd);
-            receive_fds_[0] = receive_fds_[1] = -1;
-            forward_fds_[0] = forward_fds_[1] = -1;
-            file_fds_[0] = file_fds_[1] = -1;
-            return;
-        }
-        // Best effort: a larger kernel queue absorbs brief disk stalls.
-        // User or container pipe limits may leave the default capacity.
-        ::fcntl(file_fds_[1], F_SETPIPE_SZ, 1024 * 1024);
+        if (::pipe(forward_fds_) != 0) return;
+        // Best effort: keep the existing forwarding queue size.
         ::fcntl(forward_fds_[1], F_SETPIPE_SZ, 1024 * 1024);
     }
-
     valid_ = true;
 }
 
 ReceivePipe::~ReceivePipe() {
     finish_writer();
-    for (int fd : receive_fds_) if (fd >= 0) ::close(fd);
+    close_receive_pipes();
     for (int fd : forward_fds_) if (fd >= 0) ::close(fd);
-    for (int fd : file_fds_) if (fd >= 0) ::close(fd);
+}
+
+void ReceivePipe::close_receive_pipes() {
+    for (auto& pipe : receive_pipes_) {
+        for (int& fd : pipe.fds) {
+            if (fd < 0) continue;
+            ::close(fd);
+            fd = -1;
+        }
+    }
 }
 
 /*
@@ -92,9 +100,11 @@ bool ReceivePipe::finish_writer() {
         }
         changed_.notify_all();
         writer_.join();
+        // The downstream worker only needs the forwarding pipe from here.
+        close_receive_pipes();
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (writer_error_ || written_ != queued_) {
+    if (writer_error_ || pending_pipes_ != 0) {
         errno = writer_error_ ? writer_error_ : EIO;
         return false;
     }
@@ -102,51 +112,65 @@ bool ReceivePipe::finish_writer() {
 }
 
 /*
- * Drain the local pipe into .part. Publish an offset only after those bytes
- * have been written, so file-based forwarding cannot get ahead of the writer.
+ * Write one receive pipe to .part. Publish only the bytes that reached the
+ * file so a forwarder reading from .part cannot get ahead of the writer.
  */
-void ReceivePipe::write_file() {
-    for (;;) {
-        size_t count;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            changed_.wait(lock, [&] {
-                return queued_ > written_ || writer_closed_;
-            });
-            if (queued_ == written_) return;
-            count = static_cast<size_t>(std::min<uint64_t>(
-                queued_ - written_, 256 * 1024));
-        }
-
+bool ReceivePipe::write_part(int pipe_fd, int file_fd, size_t bytes, uint64_t& written) {
+    while (bytes > 0) {
         test_write_throttle_.before_write();
 
         ssize_t n;
         do {
-            n = ::splice(file_fds_[0], nullptr, file_fd_, nullptr, count, 0);
+            n = ::splice(pipe_fd, nullptr, file_fd, nullptr,
+                         std::min(bytes, WRITE_CHUNK_SIZE), 0);
         } while (n < 0 && errno == EINTR);
         if (n <= 0) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            writer_error_ = n == 0 ? EIO : errno;
-            aborted_ = true;
+            if (n == 0) errno = EIO;
+            return false;
+        }
+
+        test_write_throttle_.wrote(static_cast<size_t>(n));
+        bytes -= static_cast<size_t>(n);
+        written += static_cast<uint64_t>(n);
+        if (on_written_ && !on_written_(written)) {
+            errno = EIO;
+            return false;
+        }
+    }
+    return true;
+}
+
+void ReceivePipe::write_file() {
+    uint64_t written = 0;
+    for (;;) {
+        const Pipe* pipe;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            changed_.wait(lock, [&] {
+                return pending_pipes_ != 0 || writer_closed_;
+            });
+            if (pending_pipes_ == 0) return;
+            pipe = &receive_pipes_[first_pipe_];
+        }
+
+        // Keep the slot occupied while it is being drained. The receiver can
+        // reuse it only after the last byte has reached .part.
+        if (!write_part(pipe->fds[0], file_fd_, pipe->bytes, written)) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                writer_error_ = errno;
+                aborted_ = true;
+            }
             changed_.notify_all();
             return;
         }
-        test_write_throttle_.wrote(static_cast<size_t>(n));
 
-        uint64_t written;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            written_ += static_cast<uint64_t>(n);
-            written = written_;
+            first_pipe_ = (first_pipe_ + 1) % pipe_count_;
+            --pending_pipes_;
         }
         changed_.notify_all();
-        if (on_written_ && !on_written_(written)) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            writer_error_ = EIO;
-            aborted_ = true;
-            changed_.notify_all();
-            return;
-        }
     }
 }
 
@@ -158,17 +182,39 @@ void ReceivePipe::abort() {
     changed_.notify_all();
 }
 
-/**
- * @brief Receive data from the socket and store it into the specified file descriptor.
- *
- * This function pulls up to `count` bytes from the given socket file descriptor
- * into the receive pipe and then writes it to the specified file descriptor.
- * In live relay mode, it also duplicates the data to the forward pipe for forwarding.
- * 
- * @param socket_fd 
- * @param file_fd 
- * @param count 
- * @return ssize_t 
+/*
+ * The caller holds mutex_. Two pending pipes mean there's a queued tail
+ * apart from the head the writer can drain. Only append to that tail.
+ */
+void ReceivePipe::pack_small_receive(Pipe& pipe) {
+    if (pending_pipes_ < 2 || pipe.capacity <= 0) return;
+
+    const size_t batch_size = std::min(static_cast<size_t>(pipe.capacity), WRITE_CHUNK_SIZE);
+    if (pipe.bytes > batch_size / 2) return;
+
+    const size_t last = (first_pipe_ + pending_pipes_ - 1) % pipe_count_;
+    Pipe& tail = receive_pipes_[last];
+    
+    if (tail.capacity <= 0) return;
+
+    const size_t tail_limit = std::min(static_cast<size_t>(tail.capacity), WRITE_CHUNK_SIZE);
+    if (tail.bytes + pipe.bytes > tail_limit) return;
+
+    ssize_t moved;
+    do {
+        moved = ::splice(pipe.fds[0], nullptr, tail.fds[1], nullptr,
+                         pipe.bytes, SPLICE_F_NONBLOCK);
+    } while (moved < 0 && errno == EINTR);
+    if (moved <= 0) return;
+
+    // Any suffix still in the receive pipe will be queued after the tail.
+    tail.bytes += static_cast<size_t>(moved);
+    pipe.bytes -= static_cast<size_t>(moved);
+}
+
+/*
+ * Receive into an empty pipe. In relay mode tee() publishes the live bytes.
+ * Give the pipe to the writer, packing small receives when it falls behind.
  */
 ssize_t ReceivePipe::receive_to_file(int socket_fd, int file_fd, size_t count) {
     if (!valid_ || (relay_ && !writer_.joinable())) {
@@ -176,142 +222,67 @@ ssize_t ReceivePipe::receive_to_file(int socket_fd, int file_fd, size_t count) {
         return -1;
     }
 
+    Pipe* pipe;
+    bool fallback;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (aborted_ || writer_error_) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [&] {
+            return aborted_ || pending_pipes_ < pipe_count_;
+        });
+        if (aborted_) {
             errno = writer_error_ ? writer_error_ : ECANCELED;
             return -1;
         }
+        // Only this thread adds pipes. The writer moving the head leaves
+        // the next free slot in the same place until this receive is queued.
+        const size_t next = (first_pipe_ + pending_pipes_) % pipe_count_;
+        pipe = &receive_pipes_[next];
+        fallback = fallback_;
     }
 
     ssize_t pulled;
     do {
-        // Pull data from the socket into the receive pipe. This may block until
-        // some data is available or an error occurs.
-        pulled = ::splice(socket_fd, nullptr, receive_fds_[1], nullptr, count, 0);
+        pulled = ::splice(socket_fd, nullptr, pipe->fds[1], nullptr, count, 0);
     } while (pulled < 0 && errno == EINTR);
     if (pulled <= 0) return pulled;
 
-    size_t remaining = static_cast<size_t>(pulled);
-
-    while (remaining > 0) {
-        size_t to_store = remaining;
-        if (relay_) {
-            // uint64_t forwarded_before;
-            bool fallback;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (aborted_ || writer_error_) {
-                    errno = writer_error_ ? writer_error_ : ECANCELED;
-                    return -1;
-                }
-                // forwarded_before = forwarded_;
-                fallback = fallback_;
-            }
-
-            /*
-             * Copy pipe references for downstream forwarding. If that pipe
-             * fills, remember where forwarding must continue from .part.
-             */
-            if (!fallback) {
-                ssize_t duplicated;
-                do {
-                    duplicated = ::tee(
-                                        receive_fds_[0], 
-                                        forward_fds_[1], 
-                                        remaining,
-                                        SPLICE_F_NONBLOCK
-                                    );
-                } while (duplicated < 0 && errno == EINTR);
-
-                if (duplicated < 0 && errno == EAGAIN) {
-                    {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        fallback_ = true;
-                        fallback_offset_ = published_;
-                    }
-                    changed_.notify_all();
-
-                    continue;
-                }
-
-                if (duplicated <= 0) {
-                    if (duplicated == 0) errno = EIO;
-                    return -1;
-                }
-                
-                to_store = static_cast<size_t>(duplicated);
-
-                // The forwarder may drain B while the file writer drains its
-                // own queued pipe into .part.
-                
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    published_ += to_store;
-                }
-                changed_.notify_all();
-
-
-            }
-        }
-
-        size_t stored = 0;
-        while (stored < to_store) {
-
-            uint64_t before = 0;
-            if (relay_) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (aborted_ || writer_error_) {
-                    errno = writer_error_ ? writer_error_ : ECANCELED;
-                    return -1;
-                }
-                before = written_;
-            }
-
-            /*
-             * Move the local branch into the writer's pipe. Wait if it fills
-             * until the writer makes room.
-             */
-            if (!relay_) test_write_throttle_.before_write();
-            ssize_t n = ::splice(receive_fds_[0], nullptr,
-                                 relay_ ? file_fds_[1] : file_fd, nullptr,
-                                 to_store - stored,
-                                 relay_ ? SPLICE_F_NONBLOCK : 0);
-            
-            if (n < 0 && errno == EINTR) 
-                continue;
-
-            if (n < 0 && relay_ && errno == EAGAIN) {
-                std::unique_lock<std::mutex> lock(mutex_);
-                changed_.wait(lock, [&] {
-                    return writer_error_ || aborted_ || written_ != before;
-                });
-                if (writer_error_ || aborted_) {
-                    errno = writer_error_ ? writer_error_ : ECANCELED;
-                    return -1;
-                }
-                continue;
-            }
-
-            if (n <= 0) {
-                if (n == 0) errno = EIO;
-                return -1;
-            }
-            if (!relay_) test_write_throttle_.wrote(static_cast<size_t>(n));
-            stored += static_cast<size_t>(n);
-
-            if (relay_) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    queued_ += static_cast<uint64_t>(n);
-                }
-                changed_.notify_all();
-            }
-        }
-
-        remaining -= to_store;
+    if (!relay_) {
+        uint64_t written = 0;
+        return write_part(pipe->fds[0], file_fd, static_cast<size_t>(pulled), written)
+            ? pulled : -1;
     }
 
+    if (pipe->capacity == 0) {
+        pipe->capacity = ::fcntl(pipe->fds[1], F_GETPIPE_SZ);
+    }
+
+    ssize_t duplicated = 0;
+    if (!fallback) {
+        do {
+            duplicated = ::tee(pipe->fds[0], forward_fds_[1],
+                               static_cast<size_t>(pulled), SPLICE_F_NONBLOCK);
+        } while (duplicated < 0 && errno == EINTR);
+        if (duplicated < 0 && errno == EAGAIN) duplicated = 0;
+        else if (duplicated <= 0) {
+            if (duplicated == 0) errno = EIO;
+            return -1;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        published_ += static_cast<uint64_t>(duplicated);
+        if (!fallback_ && duplicated < pulled) {
+            // tee() left the prefix in the receive pipe. Save the whole pipe
+            // and use .part for the suffix starting at the published offset.
+            fallback_ = true;
+            fallback_offset_ = published_;
+        }
+        pipe->bytes = static_cast<size_t>(pulled);
+        pack_small_receive(*pipe);
+        if (pipe->bytes != 0) ++pending_pipes_;
+    }
+    changed_.notify_all();
     return pulled;
 }
 
