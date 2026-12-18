@@ -88,7 +88,7 @@ private:
     void preempt_active_transfer(const std::string& transfer_id);
 
     void load_relay_assignments();
-    void remove_relay_assignment(const std::string& transfer_id) const;
+    void remove_relay_assignment(const std::string& transfer_id);
     bool request_rejoin(const std::string& transfer_id,
                         const RelayAssignment& assignment) const;
     void queue_rejoin(const std::string& transfer_id,
@@ -167,8 +167,8 @@ private:
      * transfer, a fan-out target, and the chain's final node all receive
      * without forwarding. 
      * 
-     * When it is set, every written byte is published to
-     * it so the forwarding thread can send that range onward immediately.
+     * In file mode, written offsets are published to the forwarder. Live
+     * modes forward received bytes while a separate writer saves .part.
      */
     bool recv_file(Connection& conn, StoredTransfer& transfer, StoredFileProgress& file_progress, bool encrypted, ProgressBar& progress, RelayForwarder* forwarder);
     bool prompt_accept(const std::string& sender_ip, const TransferRequest& req);
